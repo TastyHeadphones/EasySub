@@ -64,7 +64,6 @@ interface ShareLinkRecord {
   slug: string;
   subscriptionId: string;
   createdAt: number;
-  expiresAt: number;
   lastAccessedAt?: number;
   active: boolean;
 }
@@ -217,10 +216,10 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       }
       const share = await linkRequest<ShareLinkRecord>(env, 'create', {
         subscriptionId: id,
-        expiresAt: subscription.expiresAt,
+        slug: subscription.shareSlug,
       });
       await subsRequest<SubscriptionRecord>(env, 'update', { id, patch: { shareSlug: share.slug } });
-      return json(share, undefined, 201);
+      return json({ ...share, expiresAt: subscription.expiresAt }, undefined, 201);
     }
     return json({ error: 'Not found' }, undefined, 404);
   } catch (error) {
@@ -509,13 +508,19 @@ async function updateSubscription(id: string, body: any, env: Env) {
     throw new Error('Subscription not found');
   }
   const normalized = prepareSubscriptionUpdate(body, existing);
-  return subsRequest<SubscriptionRecord>(env, 'update', { id, patch: normalized });
+  return subsRequest<SubscriptionRecord>(env, 'update', {
+    id,
+    patch: {
+      ...normalized,
+      intervalDays: normalized.intervalDays ?? null,
+      invokeAt: normalized.invokeAt ?? null,
+    },
+  });
 }
 
 async function runCron(env: Env) {
   await Promise.all([
     subsRequest(env, 'expire', { now: Date.now() }),
-    linkRequest(env, 'prune', { now: Date.now() }),
     flushOutbox(env),
   ]);
 }
@@ -599,12 +604,15 @@ async function handlePublicLink(request: Request, env: Env) {
     });
   }
   const link = await linkRequest<ShareLinkRecord | null>(env, 'get', { slug });
-  if (!link || !link.active) {
-    return new Response('Link not found or expired', { status: 404 });
-  }
-  const subscription = await subsRequest<SubscriptionRecord | null>(env, 'get', { id: link.subscriptionId });
-  if (!subscription) {
-    return new Response('Subscription missing', { status: 404 });
+  // Older versions pruned link records while leaving the slug on the subscription.
+  const subscription = link
+    ? link.active && await subsRequest<SubscriptionRecord | null>(env, 'get', { id: link.subscriptionId })
+    : await subsRequest<SubscriptionRecord | null>(env, 'getByShareSlug', { shareSlug: slug });
+  if (!subscription || subscription.expiresAt <= Date.now()) {
+    return new Response('Link not found or expired', {
+      status: 404,
+      headers: { 'cache-control': 'no-store' },
+    });
   }
   const baseUrl = new URL(subscription.linkUrl);
   const targetUrl = new URL(subscription.linkUrl);
@@ -1294,6 +1302,11 @@ interface SubscriptionState {
   items: Record<string, SubscriptionRecord>;
 }
 
+type SubscriptionPatch = Partial<Omit<SubscriptionRecord, 'intervalDays' | 'invokeAt'>> & {
+  intervalDays?: number | null;
+  invokeAt?: number | null;
+};
+
 export class SubscriptionStore extends BaseStore<SubscriptionState> implements DurableObject {
   constructor(state: DurableObjectState) {
     super(state, { items: {} });
@@ -1305,7 +1318,8 @@ export class SubscriptionStore extends BaseStore<SubscriptionState> implements D
       Partial<SubscriptionInput> & {
         id?: string;
         now?: number;
-        patch?: Partial<SubscriptionRecord>;
+        patch?: SubscriptionPatch;
+        shareSlug?: string;
         linkUrl?: string;
       }
     >;
@@ -1315,6 +1329,7 @@ export class SubscriptionStore extends BaseStore<SubscriptionState> implements D
     }
     if (action === 'create') {
       const id = crypto.randomUUID();
+      const expiresAt = payload.expiresAt ?? payload.invokeAt ?? Date.now();
       const record: SubscriptionRecord = {
         id,
         name: payload.name ?? '',
@@ -1322,8 +1337,8 @@ export class SubscriptionStore extends BaseStore<SubscriptionState> implements D
         intervalDays: payload.intervalDays,
         invokeAt: payload.invokeAt,
         createdAt: Date.now(),
-        expiresAt: payload.expiresAt ?? payload.invokeAt ?? Date.now(),
-        status: 'active',
+        expiresAt,
+        status: expiresAt > Date.now() ? 'active' : 'expired',
         shareSlug: undefined,
       };
       this.data.items[id] = record;
@@ -1332,7 +1347,7 @@ export class SubscriptionStore extends BaseStore<SubscriptionState> implements D
     }
     if (action === 'update') {
       const id = payload.id;
-      const patch = payload.patch as Partial<SubscriptionRecord> | undefined;
+      const patch = payload.patch;
       if (!id || !patch) {
         return new Response('Invalid update payload', { status: 400 });
       }
@@ -1340,12 +1355,18 @@ export class SubscriptionStore extends BaseStore<SubscriptionState> implements D
       if (!existing) {
         return new Response('Subscription not found', { status: 404 });
       }
+      const { intervalDays = existing.intervalDays, invokeAt = existing.invokeAt, ...changes } = patch;
       const next: SubscriptionRecord = {
         ...existing,
-        ...patch,
+        ...changes,
+        intervalDays: intervalDays ?? undefined,
+        invokeAt: invokeAt ?? undefined,
         id: existing.id,
         createdAt: existing.createdAt,
       };
+      if (patch.expiresAt !== undefined) {
+        next.status = next.expiresAt > Date.now() ? 'active' : 'expired';
+      }
       this.data.items[id] = next;
       await this.persist();
       return Response.json(next);
@@ -1371,6 +1392,12 @@ export class SubscriptionStore extends BaseStore<SubscriptionState> implements D
     }
     if (action === 'get') {
       return Response.json((payload.id ? this.data.items[payload.id] : null) ?? null);
+    }
+    if (action === 'getByShareSlug') {
+      const subscription = payload.shareSlug
+        ? Object.values(this.data.items).find((item) => item.shareSlug === payload.shareSlug)
+        : null;
+      return Response.json(subscription ?? null);
     }
     if (action === 'expire') {
       const now = payload.now ?? Date.now();
@@ -1411,33 +1438,27 @@ export class LinkStore extends BaseStore<LinkState> implements DurableObject {
     }
     const { action, data } = (await request.json()) as DoMessage<{
       subscriptionId?: string;
-      expiresAt?: number;
       slug?: string;
-      now?: number;
     }>;
     const payload = data ?? {};
     if (action === 'create') {
       if (!payload.subscriptionId) {
         return new Response('subscriptionId is required', { status: 400 });
       }
-      const now = Date.now();
       const existingSlug = this.data.bySubscription[payload.subscriptionId];
-      if (existingSlug) {
-        const existing = this.data.items[existingSlug];
-        if (existing && existing.active && existing.expiresAt > now) {
-          return Response.json(existing);
-        }
-        delete this.data.bySubscription[payload.subscriptionId];
-        if (existingSlug) {
-          delete this.data.items[existingSlug];
-        }
+      const slugToReuse = payload.slug ?? existingSlug;
+      const existing = slugToReuse ? this.data.items[slugToReuse] : undefined;
+      if (existing?.active && existing.subscriptionId === payload.subscriptionId) {
+        return Response.json(existing);
       }
-      const slug = crypto.randomUUID().split('-')[0];
+      let slug = slugToReuse && !existing ? slugToReuse : crypto.randomUUID().split('-')[0];
+      while (Object.hasOwn(this.data.items, slug)) {
+        slug = crypto.randomUUID().split('-')[0];
+      }
       const record: ShareLinkRecord = {
         slug,
         subscriptionId: payload.subscriptionId,
-        createdAt: now,
-        expiresAt: payload.expiresAt ?? now + 7 * 24 * 60 * 60 * 1000,
+        createdAt: Date.now(),
         active: true,
       };
       this.data.items[slug] = record;
@@ -1446,25 +1467,14 @@ export class LinkStore extends BaseStore<LinkState> implements DurableObject {
       return Response.json(record);
     }
     if (action === 'get') {
-      const record = payload.slug ? this.data.items[payload.slug] : undefined;
+      const record = payload.slug && Object.hasOwn(this.data.items, payload.slug)
+        ? this.data.items[payload.slug]
+        : undefined;
       if (record) {
         record.lastAccessedAt = Date.now();
         await this.persist();
       }
       return Response.json(record ?? null);
-    }
-    if (action === 'prune') {
-      const now = payload.now ?? Date.now();
-      Object.keys(this.data.items).forEach((slug) => {
-        const record = this.data.items[slug];
-        if (!record) return;
-        if (record.expiresAt <= now) {
-          delete this.data.items[slug];
-          delete this.data.bySubscription[record.subscriptionId];
-        }
-      });
-      await this.persist();
-      return Response.json({ ok: true });
     }
     if (action === 'reset') {
       this.data = { items: {}, bySubscription: {} };
