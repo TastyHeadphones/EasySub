@@ -643,14 +643,21 @@ async function readFeed(response: Response): Promise<FeedCopy> {
     body.set(chunk, pos);
     pos += chunk.length;
   }
-  const text = new TextDecoder('utf-8', {fatal:true}).decode(body).trim();
-  const type = response.headers.get('content-type') ?? 'text/plain';
-  if (!text || /html|xml/i.test(type) || /^</.test(text) || /^(?:bad gateway|internal server error|service unavailable|access denied|forbidden|error\b)/i.test(text) ||
+  // Validate the bytes, not just the MIME label. Some endpoints serve
+  // plain subscriptions as text/html. Keep the original bytes for replay.
+  const text = new TextDecoder().decode(body).trim();
+  const type = response.headers.get('content-type') || 'text/plain';
+  const markup = text.startsWith('<');
+  if (!text) throw new Error('empty');
+  if (response.headers.has('cf-mitigated') || response.headers.has('content-range') ||
+      /^(?:bad gateway|internal server error|service unavailable|access denied|forbidden|error\b)/i.test(text) ||
       /error(?: code)?\s*:?\s*1015\b|you are being rate limited|too many requests|^1015$/i.test(text) ||
-      response.headers.has('cf-mitigated') || response.headers.has('content-range')) {
-    throw new Error('invalid feed');
+      (markup && /cf-error-details|cf-chl-|challenge-platform|>\s*1015\s*<|<title[^>]*>\s*(?:just a moment|access denied|attention required|error|[45]\d\d\b)/i.test(text))) {
+    throw new Error('error-page');
   }
-  const headers: Record<string, string> = {'content-type': type};
+  const headers: Record<string, string> = {
+    'content-type': !markup && /html|xml/i.test(type) ? 'text/plain; charset=utf-8' : type,
+  };
   for (const key of ['subscription-userinfo', 'profile-update-interval', 'profile-title', 'content-disposition']) {
     const value = response.headers.get(key);
     if (value) headers[key] = value;
@@ -679,15 +686,23 @@ async function loadFeed(storage: DurableObjectStorage, url: string) {
       throw new Error('upstream');
     }
     next = await readFeed(response);
-  } catch {
+  } catch (error) {
+    const reason = controller.signal.aborted ? 'timeout' :
+      error instanceof Error && ['empty','oversize','error-page','upstream'].includes(error.message)
+        ? error.message : response ? 'body-read' : 'network';
     const delay = retryDelay(response?.headers.get('retry-after') ?? null);
-    console.warn('feed refresh failed', {status: response?.status ?? 0, stale: !!copy, delay});
+    console.warn('feed refresh failed', {status: response?.status ?? 0, stale: !!copy, delay, reason});
     await storage.put('retryAt', Date.now() + delay).catch(() => console.warn('feed retry write failed'));
     return feedResponse(copy, copy ? 'stale' : 'miss', Math.ceil(delay / 1000));
   } finally {
     clearTimeout(timer);
   }
-  await storage.put('lastGood', next).catch(() => console.warn('feed snapshot write failed'));
+  try {
+    await storage.put('lastGood', next);
+    console.info('feed snapshot saved', {bytes: next.body.byteLength});
+  } catch {
+    console.warn('feed snapshot write failed');
+  }
   return feedResponse(next, 'refreshed');
 }
 
@@ -726,7 +741,12 @@ async function handlePublicLink(request: Request, env: Env) {
         method: 'POST', body: subscription.linkUrl,
       });
       if (subscription.expiresAt <= Date.now()) return new Response(null, {status: 404});
-      return method === 'HEAD' ? new Response(null, {status: result.status, headers: result.headers}) : result;
+      if (method === 'HEAD') return new Response(null, {status: result.status, headers: result.headers});
+      if (result.ok && /text\/html/i.test(result.headers.get('content-type') ?? '')) {
+        const baseUrl = new URL(subscription.linkUrl);
+        return createMirrorResponse(result, {slug, baseUrl, targetUrl: baseUrl});
+      }
+      return result;
     } catch {
       console.warn('feed storage unavailable');
       return feedResponse(undefined, 'miss');
