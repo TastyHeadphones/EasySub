@@ -588,6 +588,109 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
+// Only the selected public feed uses a canonical, anonymous GET. Other
+// shares may be session-dependent HTML mirrors and must not share a cache.
+const FEED_KEY = '3053aa4366a9c383d8ea8d51ef5f3353bdf3e3fbaf5e22abfa298f08faa94975';
+const FRESH_MS = 300_000;
+
+async function feedDigest(value: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+interface FeedCopy {
+  body: ArrayBuffer;
+  headers: Record<string, string>;
+  saved: number;
+}
+
+function feedResponse(copy: FeedCopy | undefined, kind: string, retry = 60) {
+  const headers = new Headers(copy?.headers);
+  headers.set('cache-control', 'private, no-store');
+  headers.set('x-easysub-cache', kind);
+  if (!copy) {
+    headers.set('retry-after', String(retry));
+    return new Response('Subscription temporarily unavailable', { status: 503, headers });
+  }
+  headers.set('x-easysub-saved-at', new Date(copy.saved).toISOString());
+  return new Response(copy.body, { headers });
+}
+
+function retryDelay(value: string | null) {
+  const delay = !value ? 0 : /^\d+$/.test(value)
+    ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Math.max(FRESH_MS, Number.isFinite(delay) ? delay : 0);
+}
+
+async function readFeed(response: Response): Promise<FeedCopy> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('empty');
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 1024 * 1024) {
+      void reader.cancel().catch(() => {});
+      throw new Error('oversize');
+    }
+    parts.push(value);
+  }
+  const body = new Uint8Array(size);
+  let pos = 0;
+  for (const chunk of parts) {
+    body.set(chunk, pos);
+    pos += chunk.length;
+  }
+  const text = new TextDecoder('utf-8', {fatal:true}).decode(body).trim();
+  const type = response.headers.get('content-type') ?? 'text/plain';
+  if (!text || /html|xml/i.test(type) || /^</.test(text) || /^(?:bad gateway|internal server error|service unavailable|access denied|forbidden|error\b)/i.test(text) ||
+      /error(?: code)?\s*:?\s*1015\b|you are being rate limited|too many requests|^1015$/i.test(text) ||
+      response.headers.has('cf-mitigated') || response.headers.has('content-range')) {
+    throw new Error('invalid feed');
+  }
+  const headers: Record<string, string> = {'content-type': type};
+  for (const key of ['subscription-userinfo', 'profile-update-interval', 'profile-title', 'content-disposition']) {
+    const value = response.headers.get(key);
+    if (value) headers[key] = value;
+  }
+  return {body: body.buffer, headers, saved: Date.now()};
+}
+
+// A separate named LinkStore per subscription, slug and source URL.
+// The public handler checks access before every read, including stale hits.
+async function loadFeed(storage: DurableObjectStorage, url: string) {
+  const copy = await storage.get<FeedCopy>('lastGood');
+  if (copy && Date.now() - copy.saved < FRESH_MS) return feedResponse(copy, 'hit');
+  const until = await storage.get<number>('retryAt') ?? 0;
+  if (until > Date.now()) {
+    return feedResponse(copy, copy ? 'stale' : 'miss', Math.ceil((until - Date.now()) / 1000));
+  }
+  let response: Response | undefined;
+  let next: FeedCopy;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    response = await fetch(url, {redirect: 'manual', signal: controller.signal,
+      headers: {'accept': '*/*', 'user-agent': MIRROR_USER_AGENT}});
+    if (response.status !== 200) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error('upstream');
+    }
+    next = await readFeed(response);
+  } catch {
+    const delay = retryDelay(response?.headers.get('retry-after') ?? null);
+    console.warn('feed refresh failed', {status: response?.status ?? 0, stale: !!copy, delay});
+    await storage.put('retryAt', Date.now() + delay).catch(() => console.warn('feed retry write failed'));
+    return feedResponse(copy, copy ? 'stale' : 'miss', Math.ceil(delay / 1000));
+  } finally {
+    clearTimeout(timer);
+  }
+  await storage.put('lastGood', next).catch(() => console.warn('feed snapshot write failed'));
+  return feedResponse(next, 'refreshed');
+}
+
 async function handlePublicLink(request: Request, env: Env) {
   const url = new URL(request.url);
   const segments = url.pathname.split('/');
@@ -613,6 +716,21 @@ async function handlePublicLink(request: Request, env: Env) {
       status: 404,
       headers: { 'cache-control': 'no-store' },
     });
+  }
+  if ((method === 'GET' || method === 'HEAD') && !extraPath && !url.search &&
+      await feedDigest(slug) === FEED_KEY) {
+    const key = await feedDigest(JSON.stringify([subscription.id, slug, subscription.linkUrl]));
+    const feed = singletonStub(env.DO_LINKS, 'feed:' + key);
+    try {
+      const result = await feed.fetch('https://do.internal/feed', {
+        method: 'POST', body: subscription.linkUrl,
+      });
+      if (subscription.expiresAt <= Date.now()) return new Response(null, {status: 404});
+      return method === 'HEAD' ? new Response(null, {status: result.status, headers: result.headers}) : result;
+    } catch {
+      console.warn('feed storage unavailable');
+      return feedResponse(undefined, 'miss');
+    }
   }
   const baseUrl = new URL(subscription.linkUrl);
   const targetUrl = new URL(subscription.linkUrl);
@@ -1426,12 +1544,19 @@ interface LinkState {
 }
 
 export class LinkStore extends BaseStore<LinkState> implements DurableObject {
+  private refresh?: Promise<Response>;
+
   constructor(state: DurableObjectState) {
     super(state, { items: {}, bySubscription: {} });
   }
 
   async fetch(request: Request) {
     await this.ready;
+    if (new URL(request.url).pathname === '/feed') {
+      const url = await request.text();
+      this.refresh ??= loadFeed(this.state.storage, url).finally(() => { this.refresh = undefined; });
+      return (await this.refresh).clone();
+    }
     if (!this.data.bySubscription) {
       this.data.bySubscription = {};
       await this.persist();
